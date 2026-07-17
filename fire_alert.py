@@ -16,9 +16,12 @@ still active), plus a follow-up notification when a previously-alerted
 fire is no longer active/nearby ("resolved").
 
 Run manually:  python3 fire_alert.py
+Test message:  python3 fire_alert.py --test   (sends a fake nearby-fire alert,
+               using real data formatting, without touching the state file)
 Schedule:      see the cron line at the bottom of this file.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -40,6 +43,14 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 STATE_FILE = os.environ.get("FIRE_ALERT_STATE_FILE", "/data/state.json")
+
+WIND_DIRS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+             "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+
+
+def deg_to_compass(deg):
+    ix = int((deg / 22.5) + 0.5) % 16
+    return WIND_DIRS[ix]
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -98,12 +109,17 @@ def fire_block(f):
     terrain = f.get("terrain")
     aerial = f.get("aerial")
     dist = f.get("_dist_km")
+    wind = f.get("_wind")
     lines = [f"📍 <b>{loc}</b>"]
     if dist is not None:
         lines.append(f"   📏 {dist:.1f} km · estado: {status}")
     else:
         lines.append(f"   estado: {status}")
     lines.append(f"   🕒 início: {started}")
+    if wind:
+        lines.append(f"   💨 vento no local: {wind['wind_speed']} km/h, direção {wind['wind_dir']} ({wind['wind_dir_deg']}°)")
+    else:
+        lines.append("   💨 vento no local: indisponível")
     lines.append(
         f"   🚒 {man if man is not None else '?'} bombeiros"
         f"  🚛 {terrain if terrain is not None else '?'} veículos"
@@ -112,8 +128,80 @@ def fire_block(f):
     return "\n".join(lines)
 
 
+def get_wind_for_locations(fires):
+    """
+    Fetches current wind speed/direction at each fire's own coordinates,
+    in a single batched Open-Meteo request. Returns dict fire_id(f) ->
+    {"wind_speed": .., "wind_dir": .., "wind_dir_deg": ..}. {} on failure.
+    """
+    targets = []
+    for f in fires:
+        try:
+            flat = float(f.get("lat"))
+            flon = float(f.get("lng") or f.get("lon"))
+        except (TypeError, ValueError):
+            continue
+        targets.append((fire_id(f), flat, flon))
+
+    if not targets:
+        return {}
+
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": ",".join(str(t[1]) for t in targets),
+        "longitude": ",".join(str(t[2]) for t in targets),
+        "current": "wind_speed_10m,wind_direction_10m",
+        "wind_speed_unit": "kmh",
+        "timezone": "Europe/Lisbon",
+    }
+    try:
+        r = requests.get(url, params=params, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        print(f"Wind-at-fire lookup failed: {e}", file=sys.stderr)
+        return {}
+
+    results = data if isinstance(data, list) else [data]
+
+    winds = {}
+    for (fid, _lat, _lon), res in zip(targets, results):
+        try:
+            cur = res["current"]
+            winds[fid] = {
+                "wind_speed": cur["wind_speed_10m"],
+                "wind_dir_deg": cur["wind_direction_10m"],
+                "wind_dir": deg_to_compass(cur["wind_direction_10m"]),
+            }
+        except (KeyError, TypeError):
+            continue
+    return winds
+
+
 def fire_id(f):
     return str(f.get("id") or f.get("sgif") or f"{f.get('lat')},{f.get('lng') or f.get('lon')}")
+
+
+def send_test_message():
+    """Sends a fake 'new fire nearby' alert through the real formatting/
+    send path, so you can confirm Telegram delivery without waiting for
+    (or faking) an actual fire. Does NOT touch the state file."""
+    fake_fire = {
+        "id": "TEST-0000",
+        "location": "Fajão, Pampilhosa da Serra (mensagem de TESTE)",
+        "status": "Em Curso",
+        "date": "17-07-2026",
+        "hour": "12:00",
+        "man": 42,
+        "terrain": 10,
+        "aerial": 2,
+        "_dist_km": 1.2,
+        "_wind": {"wind_speed": 15.0, "wind_dir_deg": 270, "wind_dir": "W"},
+    }
+    lines = [f"🧪 <b>MENSAGEM DE TESTE — fire_alert.py</b>\n"]
+    lines.append(fire_block(fake_fire))
+    lines.append("\nSe recebeste isto, o Telegram está configurado corretamente.")
+    send_telegram("\n".join(lines))
 
 
 def main():
@@ -143,6 +231,10 @@ def main():
     resolved_fires = already_alerted - nearby_ids
 
     if new_fires:
+        winds = get_wind_for_locations(new_fires)
+        for f in new_fires:
+            f["_wind"] = winds.get(fire_id(f))
+
         lines = [f"🔥 <b>NOVO INCÊNDIO a menos de {NEARBY_RADIUS_KM} km de {html.escape(LOCATION_NAME)}!</b>\n"]
         for f in sorted(new_fires, key=lambda x: x["_dist_km"]):
             lines.append(fire_block(f))
@@ -163,7 +255,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Fire proximity alert checker")
+    parser.add_argument("--test", action="store_true", help="Send a fake test alert via Telegram and exit")
+    args = parser.parse_args()
+
+    if args.test:
+        send_test_message()
+    else:
+        main()
 
 # ---------------------------------------------------------------------------
 # Cron example (bare-metal/LXC use) — runs every hour, on the hour

@@ -85,6 +85,58 @@ def get_weather():
     }
 
 
+def get_wind_for_locations(fires):
+    """
+    Fetches current wind speed/direction at each fire's own coordinates,
+    in a single batched Open-Meteo request. Returns a dict keyed by the
+    fire's id (fallback: index) -> {"wind_speed": .., "wind_dir": .., "wind_dir_deg": ..}
+    Fires without valid coordinates are skipped. Returns {} on total failure.
+    """
+    targets = []
+    for f in fires:
+        try:
+            flat = float(f.get("lat"))
+            flon = float(f.get("lng") or f.get("lon"))
+        except (TypeError, ValueError):
+            continue
+        targets.append((str(f.get("id") or id(f)), flat, flon))
+
+    if not targets:
+        return {}
+
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": ",".join(str(t[1]) for t in targets),
+        "longitude": ",".join(str(t[2]) for t in targets),
+        "current": "wind_speed_10m,wind_direction_10m",
+        "wind_speed_unit": "kmh",
+        "timezone": "Europe/Lisbon",
+    }
+    try:
+        r = requests.get(url, params=params, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        print(f"Wind-at-fire lookup failed: {e}", file=sys.stderr)
+        return {}
+
+    # Single location -> Open-Meteo returns one object; multiple -> a list.
+    results = data if isinstance(data, list) else [data]
+
+    winds = {}
+    for (fid, _lat, _lon), res in zip(targets, results):
+        try:
+            cur = res["current"]
+            winds[fid] = {
+                "wind_speed": cur["wind_speed_10m"],
+                "wind_dir_deg": cur["wind_direction_10m"],
+                "wind_dir": deg_to_compass(cur["wind_direction_10m"]),
+            }
+        except (KeyError, TypeError):
+            continue
+    return winds
+
+
 def get_fires():
     """Returns the full list of active fire occurrences in Portugal."""
     url = "https://api-dev.fogos.pt/new/fires"
@@ -104,12 +156,17 @@ def fire_block(f, show_distance=False):
     man = f.get("man")
     terrain = f.get("terrain")
     aerial = f.get("aerial")
+    wind = f.get("_wind")
     lines = [f"📍 <b>{loc}</b>"]
     if show_distance and f.get("_dist_km") is not None:
         lines.append(f"   📏 {f['_dist_km']:.1f} km · estado: {status}")
     else:
         lines.append(f"   estado: {status}")
     lines.append(f"   🕒 início: {started}")
+    if wind:
+        lines.append(f"   💨 vento no local: {wind['wind_speed']} km/h, direção {wind['wind_dir']} ({wind['wind_dir_deg']}°)")
+    else:
+        lines.append("   💨 vento no local: indisponível")
     lines.append(
         f"   🚒 {man if man is not None else '?'} bombeiros"
         f"  🚛 {terrain if terrain is not None else '?'} veículos"
@@ -154,6 +211,17 @@ def build_report():
 
         lines.append(f"Total de ocorrências ativas: {len(fires)}")
 
+        # Top 5 fires nationally with the largest deployed response, for context
+        relevant = sorted(fires, key=lambda x: x.get("man") or 0, reverse=True)[:5]
+
+        # Fetch wind at each fire location we're about to display, in one batch
+        to_show = {id(f): f for f in nearby}
+        to_show.update({id(f): f for f in relevant})
+        winds = get_wind_for_locations(list(to_show.values()))
+        for f in to_show.values():
+            fid = str(f.get("id") or id(f))
+            f["_wind"] = winds.get(fid)
+
         if nearby:
             lines.append(f"\n⚠️ <b>{len(nearby)} incêndio(s) a menos de {NEARBY_RADIUS_KM} km</b>")
             for f in sorted(nearby, key=lambda x: x["_dist_km"]):
@@ -161,8 +229,6 @@ def build_report():
         else:
             lines.append(f"\nNenhum incêndio a menos de {NEARBY_RADIUS_KM} km da localização.")
 
-        # Top 5 fires nationally with the largest deployed response, for context
-        relevant = sorted(fires, key=lambda x: x.get("man") or 0, reverse=True)[:5]
         lines.append("\n🇵🇹 <b>Maiores ocorrências no país (top 5 por meios no terreno)</b>")
         for f in relevant:
             lines.append(fire_block(f, show_distance=False))
