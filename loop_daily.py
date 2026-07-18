@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 Runs daily_report.run() once per day at DAILY_HOUR:DAILY_MINUTE
-(Europe/Lisbon time by default). Meant to be the container's long-running
-process — no cron needed inside the image.
+(Europe/Lisbon time by default), AND listens for an on-demand "/report"
+(or "/daily", "/relatorio") message on Telegram to send it immediately.
+Meant to be the container's long-running process — no cron needed inside
+the image.
 """
 import os
 import time
@@ -34,11 +36,27 @@ def seconds_until_next_run():
 
 if __name__ == "__main__":
     print(f"daily_report loop started. Will run daily at {DAILY_HOUR:02d}:{DAILY_MINUTE:02d} ({TZ_NAME}).", flush=True)
+    print("Also listening for on-demand '/report' via Telegram.", flush=True)
+    offset = None
     while True:
-        wait = seconds_until_next_run()
-        print(f"Sleeping {wait/3600:.1f}h until next run...", flush=True)
-        time.sleep(wait)
-        print(f"[{now().isoformat()}] Running daily report...", flush=True)
+        deadline = time.time() + seconds_until_next_run()
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            poll_timeout = max(1, min(25, int(remaining)))
+            try:
+                offset, triggered = daily_report.poll_telegram_command(offset, timeout=poll_timeout)
+            except Exception as e:
+                print(f"poll_telegram_command raised: {e}", flush=True)
+                triggered = False
+                time.sleep(5)  # avoid a tight loop if something's persistently wrong
+            if triggered:
+                print(f"[{now().isoformat()}] On-demand /report received, sending now...", flush=True)
+                try:
+                    daily_report.run()
+                except Exception as e:
+                    print(f"daily_report.run() raised: {e}", flush=True)
+
+        print(f"[{now().isoformat()}] Running scheduled daily report...", flush=True)
         try:
             daily_report.run()
         except Exception as e:

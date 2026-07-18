@@ -237,6 +237,40 @@ def build_report():
     return "\n".join(lines), nearby
 
 
+def poll_telegram_command(offset, timeout=25):
+    """
+    Long-polls Telegram for new messages (up to `timeout`s) and checks
+    whether the configured chat sent an on-demand command (/report, /daily,
+    /relatorio). Returns (new_offset, command_received: bool). Safe to call
+    in a loop — the long-poll timeout itself paces the calls.
+    """
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return offset, False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    params = {"timeout": timeout, "allowed_updates": '["message"]'}
+    if offset is not None:
+        params["offset"] = offset
+    try:
+        r = requests.get(url, params=params, timeout=timeout + 10)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        print(f"Telegram command poll failed: {e}", file=sys.stderr)
+        return offset, False
+
+    triggered = False
+    new_offset = offset
+    for update in data.get("result", []):
+        new_offset = update["update_id"] + 1
+        msg = update.get("message", {})
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        text = (msg.get("text") or "").strip().lower()
+        if chat_id == str(TELEGRAM_CHAT_ID) and text in ("/report", "/daily", "/relatorio"):
+            triggered = True
+    return new_offset, triggered
+
+
 def send_telegram(text):
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID must be set (env vars). Printing report instead:\n")
