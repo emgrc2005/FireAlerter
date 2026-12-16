@@ -1,0 +1,8 @@
+# secrets and local files: never commit
+.env
+.env.*
+!.env.example
+.claude/
+*.log
+state.json
+__pycache__/

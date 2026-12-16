@@ -24,10 +24,13 @@ Schedule daily: see the cron line at the bottom of this file.
 import os
 import sys
 import html
+import time
 from datetime import datetime
 from math import radians, sin, cos, sqrt, atan2
 
 import requests
+
+import common
 
 # ---------------------------------------------------------------------------
 # Configuration — edit these or set as environment variables
@@ -51,6 +54,33 @@ def deg_to_compass(deg):
     return WIND_DIRS[ix]
 
 
+def get_with_retry(url, params=None, headers=None, timeout=15, retries=3, backoff=5):
+    """
+    GET with a few retries on transient failures (5xx, timeouts, connection
+    errors). Raises the last exception if every attempt fails.
+    """
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.get(url, params=params, headers=headers, timeout=timeout)
+            r.raise_for_status()
+            return r
+        except requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status is not None and status < 500:
+                raise  # client error (4xx) — retrying won't help
+            last_exc = e
+        except requests.exceptions.RequestException as e:
+            last_exc = e
+
+        if attempt < retries:
+            wait = backoff * attempt
+            print(common.redact(f"Request to {url} failed (attempt {attempt}/{retries}): {last_exc}. Retrying in {wait}s..."), file=sys.stderr)
+            time.sleep(wait)
+
+    raise last_exc
+
+
 def haversine_km(lat1, lon1, lat2, lon2):
     r = 6371.0
     dlat = radians(lat2 - lat1)
@@ -69,8 +99,7 @@ def get_weather():
         "wind_speed_unit": "kmh",
         "timezone": "Europe/Lisbon",
     }
-    r = requests.get(url, params=params, timeout=15)
-    r.raise_for_status()
+    r = get_with_retry(url, params=params, timeout=15)
     data = r.json()
     cur = data["current"]
     daily = data["daily"]
@@ -113,11 +142,10 @@ def get_wind_for_locations(fires):
         "timezone": "Europe/Lisbon",
     }
     try:
-        r = requests.get(url, params=params, timeout=15)
-        r.raise_for_status()
+        r = get_with_retry(url, params=params, timeout=15)
         data = r.json()
     except Exception as e:
-        print(f"Wind-at-fire lookup failed: {e}", file=sys.stderr)
+        print(common.redact(f"Wind-at-fire lookup failed: {e}"), file=sys.stderr)
         return {}
 
     # Single location -> Open-Meteo returns one object; multiple -> a list.
@@ -139,13 +167,7 @@ def get_wind_for_locations(fires):
 
 def get_fires():
     """Returns the full list of active fire occurrences in Portugal."""
-    url = "https://api-dev.fogos.pt/new/fires"
-    r = requests.get(url, timeout=15, headers={"User-Agent": "daily-report-script/1.0"})
-    r.raise_for_status()
-    payload = r.json()
-    # The endpoint wraps results under "data" in most fogos.pt responses.
-    fires = payload.get("data", payload if isinstance(payload, list) else [])
-    return fires
+    return common.get_fires(user_agent="daily-report-script/1.1")
 
 
 def fire_block(f, show_distance=False):
@@ -182,7 +204,7 @@ def build_report():
         fires = get_fires()
     except Exception as e:
         fires = None
-        fires_error = str(e)
+        fires_error = common.redact(e)
 
     nearby = []
     lines = []
@@ -256,7 +278,7 @@ def poll_telegram_command(offset, timeout=25):
         r.raise_for_status()
         data = r.json()
     except Exception as e:
-        print(f"Telegram command poll failed: {e}", file=sys.stderr)
+        print(common.redact(f"Telegram command poll failed: {e}"), file=sys.stderr)
         return offset, False
 
     triggered = False
@@ -286,7 +308,7 @@ def send_telegram(text):
     if r.ok:
         print("Telegram message sent.")
     else:
-        print(f"Telegram send failed: {r.status_code} {r.text}", file=sys.stderr)
+        print(common.redact(f"Telegram send failed: {r.status_code} {r.text}"), file=sys.stderr)
 
 
 def run():
@@ -294,7 +316,12 @@ def run():
     try:
         report, _nearby_fires = build_report()
     except Exception as e:
-        print(f"Failed to build report: {e}", file=sys.stderr)
+        print(common.redact(f"Failed to build report: {e}"), file=sys.stderr)
+        send_telegram(
+            f"⚠️ <b>Falha ao gerar o relatório diário</b>\n"
+            f"Não foi possível obter os dados necessários: {html.escape(common.redact(e))}\n"
+            f"Vai tentar-se novamente na próxima execução agendada, ou envia /report para tentar já."
+        )
         return
     send_telegram(report)
 

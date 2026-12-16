@@ -15,6 +15,7 @@ try:
 except ImportError:  # Python <3.9 fallback, shouldn't happen on slim images used here
     ZoneInfo = None
 
+import common
 import daily_report
 
 TZ_NAME = os.environ.get("TZ", "Europe/Lisbon")
@@ -36,7 +37,8 @@ def seconds_until_next_run():
 
 if __name__ == "__main__":
     print(f"daily_report loop started. Will run daily at {DAILY_HOUR:02d}:{DAILY_MINUTE:02d} ({TZ_NAME}).", flush=True)
-    print("Also listening for on-demand '/report' via Telegram.", flush=True)
+    print("Also listening for on-demand '/report' via Telegram (works all year).", flush=True)
+    print(f"Scheduled report only runs in fire season: {common.season_description()}.", flush=True)
     offset = None
     while True:
         deadline = time.time() + seconds_until_next_run()
@@ -46,7 +48,7 @@ if __name__ == "__main__":
             try:
                 offset, triggered = daily_report.poll_telegram_command(offset, timeout=poll_timeout)
             except Exception as e:
-                print(f"poll_telegram_command raised: {e}", flush=True)
+                print(common.redact(f"poll_telegram_command raised: {e}"), flush=True)
                 triggered = False
                 time.sleep(5)  # avoid a tight loop if something's persistently wrong
             if triggered:
@@ -54,10 +56,13 @@ if __name__ == "__main__":
                 try:
                     daily_report.run()
                 except Exception as e:
-                    print(f"daily_report.run() raised: {e}", flush=True)
+                    print(common.redact(f"daily_report.run() raised: {e}"), flush=True)
 
+        if not common.in_fire_season():
+            print(f"[{now().isoformat()}] Outside fire season, skipping scheduled daily report.", flush=True)
+            continue
         print(f"[{now().isoformat()}] Running scheduled daily report...", flush=True)
         try:
             daily_report.run()
         except Exception as e:
-            print(f"daily_report.run() raised: {e}", flush=True)
+            print(common.redact(f"daily_report.run() raised: {e}"), flush=True)

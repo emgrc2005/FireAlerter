@@ -30,6 +30,8 @@ from math import radians, sin, cos, sqrt, atan2
 
 import requests
 
+import common
+
 # ---------------------------------------------------------------------------
 # Configuration — edit these or set as environment variables
 # ---------------------------------------------------------------------------
@@ -62,11 +64,7 @@ def haversine_km(lat1, lon1, lat2, lon2):
 
 
 def get_fires():
-    url = "https://api-dev.fogos.pt/new/fires"
-    r = requests.get(url, timeout=15, headers={"User-Agent": "fire-alert-script/1.0"})
-    r.raise_for_status()
-    payload = r.json()
-    return payload.get("data", payload if isinstance(payload, list) else [])
+    return common.get_fires(user_agent="fire-alert-script/1.1")
 
 
 def load_state():
@@ -75,6 +73,12 @@ def load_state():
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {"alerted_ids": []}
+
+
+def reset_state():
+    """Forget alerted fires (used when the fire season ends), so next season
+    does not start with a bogus "fires resolved" message."""
+    save_state({"alerted_ids": []})
 
 
 def save_state(state):
@@ -97,7 +101,7 @@ def send_telegram(text):
     if r.ok:
         print("Telegram message sent.")
     else:
-        print(f"Telegram send failed: {r.status_code} {r.text}", file=sys.stderr)
+        print(common.redact(f"Telegram send failed: {r.status_code} {r.text}"), file=sys.stderr)
 
 
 def fire_block(f):
@@ -159,7 +163,7 @@ def get_wind_for_locations(fires):
         r.raise_for_status()
         data = r.json()
     except Exception as e:
-        print(f"Wind-at-fire lookup failed: {e}", file=sys.stderr)
+        print(common.redact(f"Wind-at-fire lookup failed: {e}"), file=sys.stderr)
         return {}
 
     results = data if isinstance(data, list) else [data]
@@ -208,8 +212,8 @@ def main():
     try:
         fires = get_fires()
     except Exception as e:
-        print(f"Could not fetch fire data: {e}", file=sys.stderr)
-        sys.exit(1)
+        print(common.redact(f"Could not fetch fire data: {e}"), file=sys.stderr, flush=True)
+        return  # keep previous state; try again next cycle
 
     nearby = {}
     for f in fires:
