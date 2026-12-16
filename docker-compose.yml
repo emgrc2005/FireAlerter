@@ -4,25 +4,31 @@ services:
     image: fire-weather-report:latest
     container_name: daily-report
     command: ["python3", "loop_daily.py"]
-    restart: unless-stopped
+    restart: always
     environment:
       TZ: Europe/Lisbon
-      DAILY_HOUR: "7"
+      DAILY_HOUR: "10"
       DAILY_MINUTE: "0"
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      FOGOS_API_KEY: ${FOGOS_API_KEY:-}
+      FIRE_SEASON_START: "05-01"
+      FIRE_SEASON_END: "10-30"
 
   fire-alert:
     build: .
     image: fire-weather-report:latest
     container_name: fire-alert
     command: ["python3", "loop_hourly.py"]
-    restart: unless-stopped
+    restart: always
     environment:
       TZ: Europe/Lisbon
       CHECK_INTERVAL_SECONDS: "3600"
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      FOGOS_API_KEY: ${FOGOS_API_KEY:-}
+      FIRE_SEASON_START: "05-01"
+      FIRE_SEASON_END: "10-30"
       FIRE_ALERT_STATE_FILE: /data/state.json
     volumes:
       - fire-alert-state:/data
